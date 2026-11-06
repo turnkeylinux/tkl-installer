@@ -886,21 +886,32 @@ class UI:
         log.info("=== %s ===", title)
         self.infobox(f"  Stage: {title}\n\n  Please wait...")
 
-    def fatal(self, msg: str, code: int = 1) -> NoReturn:
+    def fatal(
+        self,
+        msg: str,
+        code: int = 1,
+        *,
+        interactive: bool = True,
+    ) -> NoReturn:
         """Display a fatal error dialog and exit.
 
         Args:
             msg (str): Error message to display.
             code (int): Exit code passed to ``sys.exit()``.
                 Defaults to ``1``.
+            interactive (bool): Whether to wait for dialog acknowledgement.
 
         """
         log.error("FATAL: %s", msg)
+        if not interactive:
+            print(msg, file=sys.stderr)
+            sys.exit(code)
+        title = "Installation cancelled" if code == 0 else "Fatal Error"
         self._d.msgbox(
-            f"Fatal error\n\n{msg}\n\nThe installer will now exit.",
+            f"{msg}\n\nThe installer will now exit.",
             width=_MAX_WIDTH,
             height=_MSG_HEIGHT + 4,
-            title="Fatal Error",
+            title=title,
         )
         sys.exit(code)
 

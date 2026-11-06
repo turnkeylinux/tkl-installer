@@ -17,10 +17,10 @@ from .disks import (
     DiskInfo,
     _disk_info_sort_key,
     detect_uefi,
+    disk_target_error,
     get_candidate_disks,
     human_size,
     probe_disks,
-    validate_disk_size,
 )
 from .installer import find_squashfs
 from .live import assert_live_system, get_ram_mb
@@ -99,63 +99,7 @@ def run_interactive(cfg: InstallerConfig) -> InstallerConfig:
 
     # step 2: disk selection
     ui.header("Disk Selection")
-    ui.step("Probing block devices...")
-    all_disks = probe_disks()
-    candidates = get_candidate_disks(all_disks)
-
-    if not candidates:
-        ui.fatal(
-            "No suitable installation target disks found.\n"
-            "    (The live device is excluded; check that a drive is"
-            " connected.)",
-        )
-
-    disk: DiskInfo | None = None
-
-    if cfg.disk:
-        # validate the pre-configured disk
-        found = next((d for d in candidates if d.path == cfg.disk), None)
-        if found is None:
-            ui.fatal(
-                f"Specified disk '{cfg.disk}' not found or is the live"
-                " device.",
-            )
-        disk = found
-        ui.ok(
-            f"Using pre-configured disk: {disk.path}"
-            " ({human_size(disk.size_mb)})",
-        )
-    elif len(candidates) == 1:
-        disk = candidates[0]
-        ui.ok(f"Single disk found: {disk.path} ({human_size(disk.size_mb)})")
-    elif cfg.unattended:
-        # Multiple candidates and no disk pre-configured - cannot choose.
-        ui.fatal(
-            "Unattended mode: multiple disks found and no --disk specified.\n"
-            "    Available: "
-            + ", ".join(
-                f"{d.path} ({human_size(d.size_mb)})" for d in candidates
-            ),
-        )
-    elif _show_disk_table(candidates):
-        # TODO - this should probably be a radio dialog.
-        disk_path = ui.choose_from_list(
-            "Which disk should be used for installation?",
-            [
-                f"{d.path}  -  {human_size(d.size_mb)}  {d.model}"
-                for d in candidates
-            ],
-        ).split()[0]
-        disk = next(d for d in candidates if d.path == disk_path)
-
-    if disk is None:
-        ui.fatal("Disk is not configured")
-
-    # size validation
-    ok, err = validate_disk_size(disk, uefi)
-    if not ok:
-        ui.fatal(err)
-
+    disk = _select_disk(cfg, uefi)
     cfg.disk = disk.path
 
     # warn if LVM PV
@@ -270,6 +214,77 @@ def run_interactive(cfg: InstallerConfig) -> InstallerConfig:
 
 
 # helper funcs
+
+
+def _select_disk(cfg: InstallerConfig, uefi: bool) -> DiskInfo:
+    """Select an eligible disk, allowing a rescan if none are available.
+
+    An explicit target is validated without substituting another disk.
+    Selection grants no permission to wipe existing data.
+    """
+    while True:
+        ui.step("Probing block devices...")
+        all_disks = probe_disks()
+
+        if cfg.disk:
+            disk = next((d for d in all_disks if d.path == cfg.disk), None)
+            if disk is None:
+                ui.fatal(
+                    f"Specified disk '{cfg.disk}' was not found.",
+                    interactive=not cfg.unattended,
+                )
+            reason = disk_target_error(disk, uefi)
+            if reason:
+                ui.fatal(reason, interactive=not cfg.unattended)
+            ui.ok(
+                f"Using pre-configured disk: {disk.path}"
+                f" ({human_size(disk.size_mb)})",
+            )
+            return disk
+
+        candidates = get_candidate_disks(all_disks, uefi)
+        if not candidates:
+            reasons = "\n".join(disk_target_error(d, uefi) for d in all_disks)
+            message = "No suitable installation target disks found."
+            if reasons:
+                message += f"\n\n{reasons}"
+            if cfg.unattended:
+                ui.fatal(message, interactive=False)
+            action = ui.choose(
+                f"{message}\n\nConnect a suitable drive, then check again.",
+                [("retry", "Check again"), ("cancel", "Cancel installation")],
+            )
+            if action == "cancel":
+                ui.fatal("Aborting at user request.", code=0)
+            continue
+
+        if len(candidates) == 1:
+            disk = candidates[0]
+            ui.ok(
+                f"Single suitable disk: {disk.path}"
+                f" ({human_size(disk.size_mb)})",
+            )
+            return disk
+
+        if cfg.unattended:
+            ui.fatal(
+                "Unattended mode: multiple disks found and no --disk"
+                " specified.\n    Available: "
+                + ", ".join(
+                    f"{d.path} ({human_size(d.size_mb)})" for d in candidates
+                ),
+                interactive=False,
+            )
+        if not _show_disk_table(candidates):
+            ui.fatal("Aborting at user request.", code=0)
+        disk_path = ui.choose(
+            "Which disk should be used for installation?",
+            [
+                (d.path, f"{human_size(d.size_mb)}  {d.model}")
+                for d in candidates
+            ],
+        )
+        return next(d for d in candidates if d.path == disk_path)
 
 
 def _show_disk_table(disks: list[DiskInfo]) -> bool:

@@ -27,7 +27,6 @@ from tkl_installer.installer import (
     copy_installer_log,
     generate_fstab,
     install_grub,
-    prepare_live_media_for_reboot,
     run_extra_commands,
     unpack_rootfs,
 )
@@ -559,22 +558,24 @@ def main() -> int:
 
     if cfg.reboot_after is None:
         do_reboot = ui.confirm(
-            "Would you like to reboot into the newly installed system now?",
+            "Installation is complete. Reboot now?\n\n"
+            "Keep the installation medium connected until shutdown asks"
+            " you to remove it. If no prompt appears, boot from the"
+            " installed disk.",
             default=True,
         )
     else:
         do_reboot = cfg.reboot_after
 
     if do_reboot:
-        ui.step("Preparing installation media for removal...")
-        prepare_live_media_for_reboot()
-        ui.warn(
-            "Please REMOVE the live installation medium (USB/CD/DVD) now,\n"
-            "    then press Enter twice to reboot.",
-        )
-        with contextlib.suppress(EOFError, KeyboardInterrupt):
-            input()
-        runner.run(["reboot"], destructive=True, check=False)
+        # live-tools prompts for media removal during shutdown, after the
+        # live filesystem is no longer needed to start the reboot command.
+        ui.step("Rebooting into the installed system...")
+        try:
+            runner.run(["reboot"], destructive=True)
+        except (runner.RunError, OSError) as e:
+            ui.error(f"Installation completed, but reboot failed: {e}")
+            return 1
     else:
         ui.step(
             "Returning to live environment. You may run the installer again if"

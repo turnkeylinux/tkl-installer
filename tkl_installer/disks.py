@@ -272,12 +272,25 @@ def _is_lvm_pv(disk_path: str) -> bool:
     return False
 
 
-def get_candidate_disks(all_disks: list[DiskInfo]) -> list[DiskInfo]:
-    """Filter out the live device, loop devices, and RAM disks.
+def disk_target_error(disk: DiskInfo, uefi: bool = False) -> str:
+    """Return why a disk cannot be an install target, or an empty string."""
+    if disk.is_live_device:
+        return f"{disk.path} is the live installation device."
+    if disk.name.startswith(("loop", "ram")):
+        return f"{disk.path} is a loop device or RAM disk."
+    return validate_disk_size(disk, uefi)[1]
+
+
+def get_candidate_disks(
+    all_disks: list[DiskInfo],
+    uefi: bool = False,
+) -> list[DiskInfo]:
+    """Exclude live, virtual, and undersized devices from install targets.
 
     Args:
         all_disks (list[DiskInfo]): All discovered disks - see
             ``.disks.DiskInfo``.
+        uefi (bool): Whether the installation uses a UEFI layout.
 
     Returns:
         list[DiskInfo]: Disks suitable as install targets - see
@@ -286,10 +299,9 @@ def get_candidate_disks(all_disks: list[DiskInfo]) -> list[DiskInfo]:
     """
     candidates = []
     for d in all_disks:
-        if d.is_live_device:
-            log.info("Skipping live device: %s", d.path)
-            continue
-        if d.name.startswith("loop") or d.name.startswith("ram"):
+        reason = disk_target_error(d, uefi)
+        if reason:
+            log.info("Skipping disk: %s", reason)
             continue
         candidates.append(d)
     return candidates

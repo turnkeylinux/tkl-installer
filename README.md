@@ -89,6 +89,17 @@ manual LVM sizes:
 tkl-installer
 ```
 
+Only disks that meet the minimum installation size are offered. The live
+installation device, loop devices, and RAM disks are excluded. Removable USB
+drives remain valid targets when they are not the live device. If no suitable
+disk is found, connect one and choose **Check again**, or cancel installation.
+An invalid explicit `--disk` target fails with a reason; correct the target
+before retrying.
+
+At completion, keep the live medium connected while reboot begins. Follow the
+shutdown prompt to remove it. If no prompt appears, boot from the installed
+disk.
+
 ### From config file
 
 ```bash
@@ -146,6 +157,19 @@ tkl_installer/
   runner.py       Subprocess execution with dry-run support
   ui_wrapper.py   Dialog output helpers
 ```
+
+## Development checks
+
+With the Debian runtime dependencies installed, run the disk-selection and
+completion regressions without accessing real disks:
+
+```bash
+python3 -m unittest discover -s tests -v
+mypy tkl_installer tkl-installer tests
+```
+
+Validate installation and reboot separately in a disposable VM booted from
+the built ISO.
 
 ## TODO
 
