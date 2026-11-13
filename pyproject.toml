@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tkl-installer"
-version = "0.1.0"
+version = "0.1.3"
 authors = [{name = "TurnKey GNU/Linux maintainers", email = "admin@turnkeylinux.org"}]
 description = "TurnKey Linux CLI OS installer, probably compatible with any Debian-based system"
 readme = "README.md"
