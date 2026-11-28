@@ -557,7 +557,7 @@ def main() -> int:
             # Force-wipe was checked in the wizard before any target VG work.
             # UUID selectors prevent a duplicate VG name targeting other disks.
             ui.step("Deactivating and removing verified target volume groups...")
-            prepare_target(TargetInspection(True, cfg.target_vgs, cfg.active_target_vgs))
+            prepare_target(TargetInspection(True, cfg.target_vgs, cfg.active_target_vgs, cfg.target_expected_lvs))
         # wipe
         ui.header("Wiping Disk")
         with ui.please_wait(f"Wiping {cfg.disk}..."):

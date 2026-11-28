@@ -16,6 +16,21 @@ class TargetInspection:
     # UUIDs, not names: duplicate VG names must never select another disk.
     target_vgs: tuple[str, ...] = ()
     active_vgs: tuple[str, ...] = ()
+    # Every target VG is represented, including an explicitly empty set.
+    expected_lvs: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+
+def _inactive_lv(row: dict) -> bool:
+    """Recognize a complete, explicitly inactive LVM report row.
+
+    Debian 13 LVM reports a false binary ``lv_active`` value as an empty
+    string. Its kernel device numbers are both -1 when the LV is inactive.
+    Missing values, unknown state and contradictory device numbers fail.
+    """
+    state = row.get('lv_active')
+    return (isinstance(state, str) and state in ('', 'inactive') and
+            row.get('lv_kernel_major') in ('-1', -1) and
+            row.get('lv_kernel_minor') in ('-1', -1))
 
 
 def _report(command: list[str], section: str) -> tuple[list[dict], list[dict]]:
@@ -191,17 +206,24 @@ def validate_target(disk: DiskInfo, new_vg_name: str | None = None) -> TargetIns
 
     active_ids: set[str] = set()
     active_vgs: set[str] = set()
+    target_lvs: dict[str, set[str]] = {vg: set() for vg in relevant_vgs}
     if relevant_vgs or target_mappings:
         lvs, lv_errors = _report(['lvs', '--all', '--reportformat', 'json', '-o',
-                                  'vg_uuid,lv_path,lv_active,lv_kernel_major,lv_kernel_minor'], 'lv')
+                                  'vg_uuid,lv_uuid,lv_path,lv_active,lv_kernel_major,lv_kernel_minor'], 'lv')
         _check_errors(lv_errors, known_unrelated)
         for lv in lvs:
             if not isinstance(lv.get('vg_uuid'), str):
                 raise ValueError('Incomplete logical-volume information')
             if lv['vg_uuid'] not in relevant_vgs:
                 continue
+            lv_id = lv.get('lv_uuid')
+            if not isinstance(lv_id, str) or not lv_id or lv_id in target_lvs[lv['vg_uuid']]:
+                raise ValueError('Missing or ambiguous target logical-volume identity')
+            target_lvs[lv['vg_uuid']].add(lv_id)
             state = lv.get('lv_active')
-            if state == 'inactive':
+            if isinstance(state, str) and state in ('', 'inactive'):
+                if not _inactive_lv(lv):
+                    raise ValueError('A target logical volume has unknown or inconsistent inactivity')
                 continue
             if state not in ('active', 'active locally'):
                 raise ValueError('A target logical volume has unknown or remote activity')
@@ -229,17 +251,30 @@ def validate_target(disk: DiskInfo, new_vg_name: str | None = None) -> TargetIns
                 raise ValueError('Invalid volume-group logical-volume count') from exc
             if expected_lvs < 0 or sum(1 for lv in lvs if lv.get('vg_uuid') == vg) < expected_lvs:
                 raise ValueError('Target logical-volume details are incomplete')
-    return TargetInspection(bool(signatures) or target_has_pv, tuple(sorted(relevant_vgs)), tuple(sorted(active_vgs)))
+    expected_lvs = tuple((vg, tuple(sorted(target_lvs[vg]))) for vg in sorted(relevant_vgs))
+    return TargetInspection(bool(signatures) or target_has_pv, tuple(sorted(relevant_vgs)),
+                            tuple(sorted(active_vgs)), expected_lvs)
 
 
 def prepare_target(inspection: TargetInspection) -> None:
     """Deactivate and remove only previously verified target VGs before wipe."""
+    expected = dict(inspection.expected_lvs)
+    if (len(expected) != len(inspection.expected_lvs) or
+            set(expected) != set(inspection.target_vgs) or
+            not set(inspection.active_vgs).issubset(expected)):
+        raise ValueError('Target logical-volume snapshot is missing or ambiguous')
     for vg in inspection.active_vgs:
         run(['vgchange', '--activate', 'n', '--select', f'vg_uuid={vg}'], destructive=True, timeout=30, capture=True)
+    # Validate every VG before removing any of them.
     for vg in inspection.target_vgs:
         rows, errors = _report(['lvs', '--all', '--reportformat', 'json', '--select', f'vg_uuid={vg}',
-                                '-o', 'vg_uuid,lv_active'], 'lv')
+                                '-o', 'vg_uuid,lv_uuid,lv_active,lv_kernel_major,lv_kernel_minor'], 'lv')
         _check_errors(errors, set())
-        if any(row.get('vg_uuid') != vg or row.get('lv_active') != 'inactive' for row in rows):
+        if any(row.get('vg_uuid') != vg or not _inactive_lv(row) for row in rows):
             raise ValueError('Target volumes did not deactivate safely')
+        identities = [row.get('lv_uuid') for row in rows]
+        if (any(not isinstance(lv_id, str) or not lv_id for lv_id in identities) or
+                len(set(identities)) != len(identities) or set(identities) != set(expected[vg])):
+            raise ValueError('Target logical-volume identities changed after deactivation')
+    for vg in inspection.target_vgs:
         run(['vgremove', '--yes', '--select', f'vg_uuid={vg}'], destructive=True, timeout=30, capture=True)

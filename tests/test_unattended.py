@@ -239,6 +239,32 @@ class UnattendedTests(unittest.TestCase):
             for stage in stages.values():
                 stage.assert_not_called()
 
+    def test_verified_lv_snapshot_flows_from_wizard_to_prepare(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            squashfs = Path(tmp) / 'root.squashfs'
+            squashfs.touch()
+            ns = runpy.run_path(str(ENTRY))
+            stages = {name: MagicMock() for name in ('wipe_disk', 'apply_scheme',
+                      'mount_partitions', 'unpack_rootfs', 'generate_fstab',
+                      'install_grub', 'run_extra_commands', 'copy_installer_log',
+                      'unmount_partitions', 'prepare_target')}
+            snapshot = TargetInspection(True, ('VG-1',), ('VG-1',), (('VG-1', ('LV-1',)),))
+            args = ['tkl-installer', '--unattended', '--force-wipe', '--disk', '/dev/vda',
+                    '--scheme', 'guided', '--squashfs', str(squashfs), '--mount-root', tmp]
+            with patch.dict(ns['main'].__globals__, {**stages, '_mount_root_in_use': lambda _root: False}), \
+                 patch('sys.argv', args), patch('os.geteuid', return_value=0), \
+                 patch.object(ns['runner'], 'require_commands'), \
+                 patch.object(interactive, 'ui', None), \
+                 patch.object(interactive, 'assert_live_system'), \
+                 patch.object(interactive, 'detect_uefi', return_value=False), \
+                 patch.object(interactive, 'probe_disks', return_value=[DiskInfo('/dev/vda', 'vda', 16384)]), \
+                 patch.object(interactive, 'validate_target', return_value=snapshot), \
+                 patch.object(interactive, '_warn_swap'), \
+                 patch.object(ui_wrapper.dialog, 'Dialog', side_effect=AssertionError('dialog invoked')), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(ns['main'](), 0)
+            stages['prepare_target'].assert_called_once_with(snapshot)
+
     def test_real_entry_missing_live_system_is_noninteractive(self):
         # Real entry point, real validation, closed stdin. Fake required command
         # names prevent host requirements from obscuring the live-system check.

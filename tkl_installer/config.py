@@ -212,6 +212,7 @@ class InstallerConfig:
     # Verified target VGs for narrowly scoped unattended cleanup.
     target_vgs: tuple[str, ...] = ()
     active_target_vgs: tuple[str, ...] = ()
+    target_expected_lvs: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     # post-install
     extra_commands: list[str] = field(default_factory=list)

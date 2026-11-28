@@ -130,6 +130,7 @@ def run_interactive(cfg: InstallerConfig) -> InstallerConfig:
             target_has_metadata = inspection.has_metadata
             cfg.target_vgs = inspection.target_vgs
             cfg.active_target_vgs = inspection.active_vgs
+            cfg.target_expected_lvs = inspection.expected_lvs
         except (RunError, OSError, ValueError) as exc:
             ui.fatal(f"Cannot safely use target {disk.path}: {exc}")
 
