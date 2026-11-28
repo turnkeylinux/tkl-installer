@@ -5,6 +5,7 @@ Maintainer: Jeremy Davis <jeremy@turnkeylinux.org>
 Build-Depends:
  debhelper-compat (= 13),
  python3 (>= 3.13),
+ python3-setuptools (>= 77.0),
  dh-python,
  pybuild-plugin-pyproject,
  python3-dialog,
