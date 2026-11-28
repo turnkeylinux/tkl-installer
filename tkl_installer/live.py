@@ -8,6 +8,7 @@ an already-installed system.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 
 from .ui_wrapper import fatal
 
@@ -94,14 +95,14 @@ def is_live_system() -> bool:
     return passed
 
 
-def assert_live_system() -> None:
+def assert_live_system(fatal_handler: Callable = fatal) -> None:
     """Abort with a clear error if not running in a live environment.
 
     Calls ``ui_wrapper.fatal()`` (exit code 2) if ``is_live_system()``
     returns ``False``.
     """
     if not is_live_system():
-        fatal(
+        fatal_handler(
             "This installer must be run from a live system.\n"
             "    It does not appear to be running in a live environment.\n"
             "    Refusing to continue to protect existing data.",

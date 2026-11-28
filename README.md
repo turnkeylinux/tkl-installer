@@ -110,11 +110,26 @@ tkl-installer --config /etc/tkl-installer.toml
 
 ```bash
 tkl-installer \
+  --unattended \
   --disk /dev/sda \
   --scheme guided \
-  --squashfs /run/live/medium/live/filesystem.squashfs \
-  --yes
+  --squashfs /run/live/medium/live/filesystem.squashfs
 ```
+
+Unattended mode requires an explicit disk, scheme and squashfs path. It returns
+to the live environment when finished; pass `--reboot` to reboot after a
+successful installation. Add `--force-wipe` only when the selected disk's
+existing contents may be erased. Unattended installation accepts existing LVM
+physical volumes only when their volume groups are complete and entirely on
+the selected disk. An unused active group is deactivated and removed by its
+UUID after wipe permission is granted. Mounted, open, shared or ambiguous
+device topologies stop before disk changes. An LVM setup failure may leave
+partial volumes on the selected disk; inspect and clean up that target before
+retrying.
+
+Use `--dry-run` to validate the installation plan without applying it or
+changing the target mount root. The command reports progress and errors on
+standard error.
 
 ## Partition Scheme Defaults
 

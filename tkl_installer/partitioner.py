@@ -187,7 +187,7 @@ def calculate_default_scheme(
     return scheme
 
 
-def apply_scheme(scheme: PartitionScheme) -> None:
+def apply_scheme(scheme: PartitionScheme, *, unattended: bool = False) -> None:
     """Apply partition scheme to disk: write the table, set up LVM, and format.
 
     Steps:
@@ -210,9 +210,14 @@ def apply_scheme(scheme: PartitionScheme) -> None:
         try:
             _setup_lvm(scheme)
             _settle()
-        except Exception:
-            # if set up fails, ensure no LV remnants remain
-            _teardown_lvm(check=False)
+        except Exception as exc:
+            if unattended:
+                raise RuntimeError(
+                    f"LVM setup failed on {scheme.disk}; partial volumes may "
+                    "remain. Inspect and clean up that target before retrying."
+                ) from exc
+            else:
+                _teardown_lvm(check=False)
             raise
         _settle()
 
@@ -294,7 +299,8 @@ def unmount_partitions(scheme: PartitionScheme, mount_root: str) -> None:
             for line in lines
             if (
                 len(line.split()) >= 2
-                and line.split()[1].startswith(mount_root)
+                and (line.split()[1] == mount_root.rstrip("/")
+                     or line.split()[1].startswith(mount_root.rstrip("/") + "/"))
             )
         ],
         reverse=True,  # deepest first
@@ -417,7 +423,7 @@ def _write_partition_table(scheme: PartitionScheme) -> None:
         else:
             ptype = "L"  # Linux filesystem
 
-        if i == len(phys) - 1:
+        if i == len(phys) - 1 and scheme.last_partition_remainder:
             lines.append(f"type={ptype}")
         else:
             lines.append(f"size={size_sectors}, type={ptype}")
@@ -450,9 +456,11 @@ def _setup_lvm(scheme: PartitionScheme) -> None:
     run(["vgcreate", "-y", vg, pv], destructive=True, capture=True)
 
     lvs = [p for p in scheme.partitions if p.name.startswith(vg + "-")]
-    for i, lv in enumerate(lvs):
+    # Reserve explicitly sized volumes first; only root may consume remainder.
+    lvs.sort(key=lambda part: part.mount == "/")
+    for lv in lvs:
         lv_name = lv.name[len(vg) + 1 :]
-        if i == len(lvs) - 1:
+        if lv.mount == "/" and scheme.lvm_root_remainder:
             size_arg = ["-l", "100%FREE"]
         else:
             size_arg = ["-L", f"{lv.size_mb}M"]

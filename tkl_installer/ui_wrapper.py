@@ -923,3 +923,55 @@ class UI:
 
         """
         self.fatal(reason, code=0)
+
+
+class UnattendedUI(UI):
+    """Report progress without constructing or invoking a dialog backend."""
+
+    def __init__(self) -> None:
+        pass
+
+    def _write(self, msg: str) -> None:
+        print(msg, file=sys.stderr, flush=True)
+        log.info("%s", msg)
+
+    def app_start(self) -> None:
+        self._write("Starting TurnKey installer")
+
+    def header(self, title: str) -> None:
+        self._write(title)
+
+    def step(self, msg: str) -> None:
+        self._write(msg)
+
+    def ok(self, msg: str) -> None:
+        self._write(msg)
+
+    def info(self, msg: str) -> None:
+        self._write(msg)
+
+    def warn(self, msg: str) -> None:
+        self._write(f"Warning: {msg}")
+
+    def error(self, msg: str) -> None:
+        self._write(f"Error: {msg}")
+
+    def fatal(self, msg: str, code: int = 1, *, interactive: bool = True) -> NoReturn:
+        self.error(msg)
+        raise SystemExit(code)
+
+    @contextlib.contextmanager
+    def please_wait(self, msg: str) -> Generator:
+        self.step(msg)
+        yield
+
+    def _unexpected_prompt(self, *args: object, **kwargs: object) -> NoReturn:
+        self.fatal("An interactive prompt is required; unattended installation stopped.")
+
+    confirm = _unexpected_prompt
+    choose = _unexpected_prompt
+    choose_from_list = _unexpected_prompt
+    prompt = _unexpected_prompt
+    prompt_size_mb = _unexpected_prompt
+    show_table = _unexpected_prompt
+    prompt_sizes_mb = _unexpected_prompt

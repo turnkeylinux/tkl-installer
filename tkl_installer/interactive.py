@@ -28,17 +28,20 @@ from .partitioner import (
     BOOT_MB,
     MIN_ROOT_MB,
     _partition_sort_key,
+    _part_name,
     _teardown_lvm,
     calculate_default_scheme,
 )
-from .ui_wrapper import UI
+from .runner import RunError
+from .lvm_safety import validate_target
+from .ui_wrapper import UI, UnattendedUI
 
 log = logging.getLogger(__name__)
 
 # minimum swap to warn about when RAM is low (MiB)
 LOW_SWAP_WARN_MB = 512
 LOW_RAM_WARN_MB = 1024
-ui = UI()
+ui: UI | None = None
 
 # any free disk space not part of a partition after interactive manual
 # partition setup will raise a warning
@@ -64,6 +67,11 @@ def run_interactive(cfg: InstallerConfig) -> InstallerConfig:
             stages - see ``.config.InstallerConfig``.
 
     """
+    global ui
+    if ui is None:
+        ui = UnattendedUI() if cfg.unattended else UI()
+    elif cfg.unattended and isinstance(ui, UI) and not isinstance(ui, UnattendedUI):
+        ui = UnattendedUI()
     ui.app_start()
 
     # Convenience: unattended mode helper - fail with a clear message instead
@@ -76,7 +84,7 @@ def run_interactive(cfg: InstallerConfig) -> InstallerConfig:
 
     # step 0: live check
     ui.header("System Check")
-    assert_live_system()
+    assert_live_system(fatal_handler=ui.fatal)
     ui.ok("Running in a live environment.")
 
     uefi = detect_uefi()
@@ -86,7 +94,7 @@ def run_interactive(cfg: InstallerConfig) -> InstallerConfig:
     ui.header("Locating Installation Source")
     if not cfg.squashfs_path:
         if cfg.unattended:
-            _unattended_fatal("squashfs_path")
+            _unattended_fatal("squashfs")
         try:
             cfg.squashfs_path = find_squashfs()
             ui.ok(f"Found rootfs: {cfg.squashfs_path}")
@@ -99,15 +107,38 @@ def run_interactive(cfg: InstallerConfig) -> InstallerConfig:
 
     # step 2: disk selection
     ui.header("Disk Selection")
+    if cfg.unattended and not cfg.disk:
+        _unattended_fatal("disk")
     disk = _select_disk(cfg, uefi)
     cfg.disk = disk.path
 
+    # A discovered partition is already sufficient to refuse. Do not run
+    # topology discovery on this common no-permission path.
+    if cfg.unattended and not cfg.force_wipe and disk.partitions:
+        ui.fatal(
+            f"Unattended mode: disk {disk.path} has existing data but"
+            " --force-wipe was not set. Aborting to prevent data loss."
+        )
+
+    target_has_metadata = False
+    if cfg.unattended:
+        try:
+            use_lvm = (cfg.scheme_type == "guided-lvm" or
+                       (cfg.scheme_type == "manual" and
+                        (cfg.manual_lvm if cfg.manual_lvm is not None else cfg.manual_partition.lvm)))
+            inspection = validate_target(disk, new_vg_name="turnkey" if use_lvm else None)
+            target_has_metadata = inspection.has_metadata
+            cfg.target_vgs = inspection.target_vgs
+            cfg.active_target_vgs = inspection.active_vgs
+        except (RunError, OSError, ValueError) as exc:
+            ui.fatal(f"Cannot safely use target {disk.path}: {exc}")
+
     # warn if LVM PV
-    if disk.is_lvm_pv:
+    if disk.is_lvm_pv and not cfg.unattended:
         ui.warn("This disk contains LVM physical volumes.")
 
     # confirm wipe if disk has existing data
-    needs_wipe = bool(disk.partitions) or disk.is_lvm_pv
+    needs_wipe = bool(disk.partitions) or target_has_metadata or (disk.is_lvm_pv and not cfg.unattended)
     if needs_wipe:
         if cfg.force_wipe:
             # Explicit permission granted - proceed without asking.
@@ -143,7 +174,7 @@ def run_interactive(cfg: InstallerConfig) -> InstallerConfig:
 
         if not cfg.scheme_type:
             if cfg.unattended:
-                _unattended_fatal("scheme_type")
+                _unattended_fatal("scheme")
             cfg.scheme_type = ui.choose(
                 "Choose a partitioning scheme:",
                 [
@@ -153,6 +184,13 @@ def run_interactive(cfg: InstallerConfig) -> InstallerConfig:
                 ],
                 default=0,
             )
+
+        mp = cfg.manual_partition
+        manual_options = (cfg.manual_lvm is not None or mp.lvm is not None or
+                          any((mp.efi_mb, mp.boot_mb, mp.swap_mb, mp.pv_mb,
+                               mp.lv_root_mb, mp.lv_swap_mb)))
+        if cfg.scheme_type != "manual" and manual_options:
+            ui.fatal("Manual partition options require --scheme manual.")
 
         # Ask about /boot placement if not already set via config/CLI.
         # Default: /boot inside / (separate_boot=False).
@@ -182,8 +220,19 @@ def run_interactive(cfg: InstallerConfig) -> InstallerConfig:
         )
 
         if cfg.scheme_type == "manual":
-            # manual always goes straight to the editor
-            scheme = _manual_scheme(scheme, disk, unattended=cfg.unattended)
+            mp = cfg.manual_partition
+            supplied = (cfg.manual_lvm is not None or mp.lvm is not None or
+                        any((mp.efi_mb, mp.boot_mb, mp.swap_mb, mp.pv_mb,
+                             mp.lv_root_mb, mp.lv_swap_mb)))
+            if cfg.unattended or supplied:
+                try:
+                    scheme = _configured_manual_scheme(cfg, disk, uefi)
+                except ValueError as exc:
+                    ui.fatal(str(exc))
+                if not cfg.unattended and not _show_scheme(scheme):
+                    ui.fatal("Aborting at user request.", code=0)
+            else:
+                scheme = _manual_scheme(scheme, disk, unattended=False)
             break
 
         # show the auto-calculated scheme; "Back" returns to the chooser
@@ -356,6 +405,72 @@ def _show_scheme(scheme: PartitionScheme, disk_size_mb: int = 0) -> bool:
     )
 
 
+def _configured_manual_scheme(cfg: InstallerConfig, disk: DiskInfo, uefi: bool) -> PartitionScheme:
+    """Construct a validated manual layout from explicit CLI/config values."""
+    mp = cfg.manual_partition
+    values = (mp.efi_mb, mp.boot_mb, mp.swap_mb, mp.pv_mb, mp.lv_root_mb, mp.lv_swap_mb)
+    if any(value < 0 for value in values):
+        raise ValueError("Manual partition sizes cannot be negative.")
+    if mp.efi_mb and not uefi:
+        raise ValueError("An EFI size requires UEFI boot.")
+    if mp.boot_mb and not cfg.separate_boot:
+        raise ValueError("A boot size requires --separate-boot.")
+    use_lvm = cfg.manual_lvm if cfg.manual_lvm is not None else mp.lvm
+    if use_lvm is None:
+        if mp.pv_mb or mp.lv_root_mb or mp.lv_swap_mb:
+            raise ValueError("LVM sizes require --manual-lvm.")
+        use_lvm = False
+    if use_lvm and mp.swap_mb:
+        raise ValueError("Plain swap size cannot be used with manual LVM.")
+    if not use_lvm and (mp.pv_mb or mp.lv_root_mb or mp.lv_swap_mb):
+        raise ValueError("LVM sizes require --manual-lvm.")
+
+    default = calculate_default_scheme(disk, uefi, "guided-lvm" if use_lvm else "guided",
+                                       separate_boot=bool(cfg.separate_boot))
+    default_size = lambda mount: next((p.size_mb for p in default.partitions if p.mount == mount), 0)
+    efi = (mp.efi_mb or default_size("/boot/efi")) if uefi else 0
+    boot = (mp.boot_mb or default_size("/boot")) if cfg.separate_boot else 0
+    swap = (mp.lv_swap_mb if use_lvm else mp.swap_mb) or default_size("swap")
+    capacity = disk.size_mb - 2
+    available = capacity - efi - boot
+    scheme = PartitionScheme(disk=disk.path, scheme_type="manual", uefi=uefi,
+                             separate_boot=bool(cfg.separate_boot), manual_lvm=bool(use_lvm))
+    number = 1
+
+    def add(size: int, fs: str, mount: str) -> str:
+        nonlocal number
+        name = _part_name(disk.path, number)
+        number += 1
+        scheme.partitions.append(PartitionEntry(name=name, size_mb=size, fs=fs, mount=mount))
+        return name
+
+    if efi:
+        add(efi, "vfat", "/boot/efi")
+    if boot:
+        add(boot, "ext4", "/boot")
+    if use_lvm:
+        pv = mp.pv_mb or available
+        root = mp.lv_root_mb or (pv - swap - 16)
+        if pv > available or pv < 512 or root < MIN_ROOT_MB or root + swap + 16 > pv:
+            raise ValueError("Manual LVM sizes exceed the disk or leave insufficient root space.")
+        scheme.last_partition_remainder = not bool(mp.pv_mb)
+        scheme.lvm_root_remainder = not bool(mp.lv_root_mb)
+        scheme.lvm_pv_partition = add(pv, "lvm2pv", "")
+        if swap:
+            scheme.partitions.append(PartitionEntry(name=scheme.lvm_vg_name + "-swap", size_mb=swap,
+                                                    fs="swap", mount="swap"))
+        scheme.partitions.append(PartitionEntry(name=scheme.lvm_vg_name + "-root", size_mb=root,
+                                                fs="ext4", mount="/"))
+    else:
+        root = available - swap
+        if root < MIN_ROOT_MB:
+            raise ValueError("Manual sizes exceed the disk or leave insufficient root space.")
+        if swap:
+            add(swap, "swap", "swap")
+        add(root, "ext4", "/")
+    return scheme
+
+
 def _manual_scheme(
     scheme: PartitionScheme,
     disk: DiskInfo,
@@ -516,7 +631,7 @@ def _manual_scheme(
                         for p in phys_editable
                     ]
                     continue
-                _new_lv_sizes = _user_new_lv_sizes
+                new_lv_sizes = _user_new_lv_sizes
 
             new_lvs: list[PartitionEntry] = []
             for lv, size_mb in zip(lv_editable, new_lv_sizes, strict=False):

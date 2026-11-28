@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from tkl_installer import interactive, ui_wrapper
+from tkl_installer.lvm_safety import TargetInspection
 from tkl_installer.config import InstallerConfig
 from tkl_installer.disks import (
     MIN_DISK_MB_EFI,
@@ -184,6 +185,7 @@ class TargetTests(unittest.TestCase):
 
     def wizard(self, target: DiskInfo, **kwargs: object) -> InstallerConfig:
         self.probe.return_value = [disk("fd0", 0), target]
+        patch.object(interactive, "validate_target", return_value=TargetInspection(target.is_lvm_pv)).start()
         patch.object(interactive, "assert_live_system").start()
         patch.object(interactive.os.path, "isfile", return_value=True).start()
         patch.object(interactive, "detect_uefi", return_value=False).start()
@@ -215,14 +217,39 @@ class TargetTests(unittest.TestCase):
         self.assertFalse(self.ui.confirm.call_args.kwargs["default"])
 
     def test_unattended_lvm_requires_force_wipe(self) -> None:
-        target = disk(is_lvm_pv=True)
+        target = disk(partitions=[PartInfo("/dev/vda1", 4096)])
         with self.assertRaises(SystemExit) as result:
-            self.wizard(target, unattended=True)
+            self.wizard(target, disk=target.path, unattended=True)
         self.assertEqual(result.exception.code, 1)
         self.assertIn("--force-wipe", self.ui.fatal.call_args.args[0])
-        cfg = self.wizard(target, unattended=True, force_wipe=True)
+        cfg = self.wizard(target, disk=target.path, unattended=True, force_wipe=True)
         self.assertEqual(cfg.disk, target.path)
         self.assertTrue(cfg.wipe_disk)
+
+    def test_partitioned_target_refuses_before_topology_probe_without_force(self) -> None:
+        target = disk(partitions=[PartInfo("/dev/vda1", 4096)])
+        self.probe.return_value = [target]
+        patch.object(interactive, "assert_live_system").start()
+        patch.object(interactive.os.path, "isfile", return_value=True).start()
+        patch.object(interactive, "detect_uefi", return_value=False).start()
+        with patch.object(interactive, "validate_target") as validate:
+            with self.assertRaises(SystemExit):
+                interactive.run_interactive(InstallerConfig(
+                    disk=target.path, unattended=True, scheme_type="guided", squashfs_path="root.squashfs"))
+        validate.assert_not_called()
+
+    def test_unattended_proven_safe_lvm_target_never_tears_down_other_volumes(self) -> None:
+        target = disk(is_lvm_pv=True)
+        with patch.object(interactive, "_teardown_lvm") as teardown:
+            cfg = self.wizard(target, disk=target.path, unattended=True, force_wipe=True)
+        teardown.assert_not_called()
+        self.assertEqual(cfg.disk, target.path)
+        self.assertTrue(cfg.wipe_disk)
+
+    def test_unattended_requires_explicit_disk_even_when_only_one_is_available(self) -> None:
+        with self.assertRaises(SystemExit):
+            self.wizard(disk(), unattended=True)
+        self.assertIn("disk", self.ui.fatal.call_args.args[0])
 
 
 class CompletionTests(unittest.TestCase):

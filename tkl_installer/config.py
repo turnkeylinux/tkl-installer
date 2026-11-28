@@ -92,6 +92,9 @@ class PartitionScheme:
     # LVM details - populated when scheme_type == "guided-lvm" or manual_lvm
     lvm_vg_name: str = "turnkey"
     lvm_pv_partition: str = ""
+    # Manual sizing may intentionally leave disk or VG space unused.
+    last_partition_remainder: bool = True
+    lvm_root_remainder: bool = True
 
 
 @dataclass
@@ -206,6 +209,9 @@ class InstallerConfig:
         default_factory=ManualPartitionConfig,
     )
     scheme: PartitionScheme | None = None
+    # Verified target VGs for narrowly scoped unattended cleanup.
+    target_vgs: tuple[str, ...] = ()
+    active_target_vgs: tuple[str, ...] = ()
 
     # post-install
     extra_commands: list[str] = field(default_factory=list)

@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import logging
 import logging.handlers
 import os
+import re
 import sys
 import tempfile
 
-from tkl_installer import __version__, runner, ui_wrapper
+from tkl_installer import __version__, interactive, runner, ui_wrapper
 from tkl_installer.config import (
     InstallerConfig,
     PartitionScheme,
@@ -31,6 +33,7 @@ from tkl_installer.installer import (
     unpack_rootfs,
 )
 from tkl_installer.interactive import run_interactive
+from tkl_installer.lvm_safety import TargetInspection, prepare_target
 from tkl_installer.partitioner import (
     apply_scheme,
     mount_partitions,
@@ -41,7 +44,21 @@ from tkl_installer.partitioner import (
 # system error code (128) + signal signal code (SIGINT = 2)
 _CTRL_C_EXIT_CODE = 130
 
-ui = ui_wrapper.UI()
+ui: ui_wrapper.UI | None = None
+
+
+def _mount_root_in_use(root: str) -> bool:
+    """Reject a target containing mounts before an unattended install."""
+    with open("/proc/mounts", encoding="utf-8") as mounts:
+        for line in mounts:
+            fields = line.split()
+            if len(fields) < 2:
+                continue
+            point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[1])
+            point = os.path.realpath(point)
+            if point == root or point.startswith(root + "/"):
+                return True
+    return False
 
 
 def _setup_logging() -> str:
@@ -196,6 +213,16 @@ def _build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
         " fails if mandatory options are missing.",
     )
     common.add_argument(
+        "--management-capabilities",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    reboot_grp = common.add_mutually_exclusive_group()
+    reboot_grp.add_argument("--reboot", dest="reboot_after", action="store_true", default=None,
+                            help="Reboot after installation completes.")
+    reboot_grp.add_argument("--no-reboot", dest="reboot_after", action="store_false",
+                            help="Return to the live environment after installation.")
+    common.add_argument(
         "--dry-run",
         action="store_true",
         default=False,
@@ -349,8 +376,14 @@ def _build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
 
 def main() -> int:
 
+    global ui
+
     basic_parser, full_parser = _build_parser()
     args = full_parser.parse_args()
+
+    if args.management_capabilities:
+        print(json.dumps({"unattended": 1}))
+        return 0
 
     if args.help:
         basic_parser.print_help()
@@ -405,6 +438,27 @@ def main() -> int:
         cfg.force_wipe = True
     if args.unattended:
         cfg.unattended = True
+    if args.reboot_after is not None:
+        cfg.reboot_after = args.reboot_after
+    elif cfg.unattended and cfg.reboot_after is None:
+        cfg.reboot_after = False
+
+    if cfg.unattended:
+        ui = ui_wrapper.UnattendedUI()
+        interactive.ui = ui
+        cfg.mount_root = os.path.realpath(cfg.mount_root)
+        if cfg.mount_root == "/":
+            ui.fatal("The installation mount root cannot be /.")
+        if not cfg.dry_run:
+            try:
+                if _mount_root_in_use(cfg.mount_root):
+                    ui.fatal("The installation mount root already contains a mount. "
+                             "Unmount it before retrying.")
+            except OSError as exc:
+                ui.fatal(f"Could not inspect existing mounts: {exc}")
+    elif ui is None:
+        ui = ui_wrapper.UI()
+        interactive.ui = ui
 
     # /boot placement (tri-state: None = not set on CLI, True/False = explicit)
     if args.separate_boot is not None:
@@ -446,6 +500,7 @@ def main() -> int:
 
     # if installed from deb, should always have these (pkg depends) but include
     # checks anyway...
+    mount_started = False
     try:
         runner.require_commands(
             # dosfstools - small package; only required for UEFI
@@ -493,7 +548,16 @@ def main() -> int:
     if scheme is None:
         ui.fatal("Internal error: no partition scheme was created.")
 
+    if cfg.dry_run:
+        ui.step("Dry run complete: no installation or reboot was performed.")
+        return 0
+
     try:
+        if cfg.unattended and cfg.target_vgs:
+            # Force-wipe was checked in the wizard before any target VG work.
+            # UUID selectors prevent a duplicate VG name targeting other disks.
+            ui.step("Deactivating and removing verified target volume groups...")
+            prepare_target(TargetInspection(True, cfg.target_vgs, cfg.active_target_vgs))
         # wipe
         ui.header("Wiping Disk")
         with ui.please_wait(f"Wiping {cfg.disk}..."):
@@ -502,10 +566,11 @@ def main() -> int:
         # partition + format
         ui.header("Partitioning")
         with ui.please_wait("Writing partition table and formatting..."):
-            apply_scheme(scheme)
+            apply_scheme(scheme, unattended=cfg.unattended)
 
         # mount
         ui.header("Mounting")
+        mount_started = True
         with ui.please_wait(
             f"Mounting partitions under {cfg.mount_root}...",
         ):
@@ -540,13 +605,15 @@ def main() -> int:
     except runner.RunError as e:
         ui.error(f"Installation failed: {e}")
         log.debug("RunError detail", exc_info=True)
-        _emergency_unmount(scheme, cfg.mount_root)
+        if mount_started or not cfg.unattended:
+            _emergency_unmount(scheme, cfg.mount_root)
         return 1
 
     except Exception as e:  # noqa: BLE001
         ui.error(f"Unexpected error during install: {e}")
         log.debug("Exception detail", exc_info=True)
-        _emergency_unmount(scheme, cfg.mount_root)
+        if mount_started or not cfg.unattended:
+            _emergency_unmount(scheme, cfg.mount_root)
         return 1
 
     # cleanup & reboot
